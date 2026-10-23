@@ -345,7 +345,7 @@ def aes_encrypt_block(
 
     # Раунды 1–13.
     for rnd in range(1, 14):
-        state = sub_bytes(state)
+        state = sub_bytes(state, SBOX)
         state = shift_rows(state)
         state = mix_columns(state)
         state = add_round_key(state, round_keys[rnd])
