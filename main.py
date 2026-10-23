@@ -1,6 +1,7 @@
 ﻿import random
 
 FILE = "data.txt"
+
 BASE_BLOCK_SIZE = 16
 
 Rcon = [0x01]  # Первый элемент
@@ -161,10 +162,56 @@ def inv_mix_columns(input_state: list[list[int]]) -> list[list[int]]:
         )
 
     return result
-    
 
-def key_expansion(key: str) -> list[str]:
-    global Rcon
+
+def key_expansion(key: bytes) -> list[bytes]:
+    if len(key) != 32:
+        raise ValueError("Длина должна быть 256")
+
+    nk = 8
+    nb = 4
+    nr = 14
+
+    # Первые восемь слов — исходный ключ.
+    words = [
+        list(key[i:i + 4])
+        for i in range(0, len(key), 4)
+    ]
+
+    rcon = 1
+
+    for i in range(nk, nb * (nr + 1)):
+        temp = words[i - 1][:]
+
+        if i % nk == 0:
+            # RotWord
+            temp = temp[1:] + temp[:1]
+
+            # SubWord
+            temp = [SBOX[b] for b in temp]
+
+            # Rcon применяется только к первому байту.
+            temp[0] ^= rcon
+            rcon = aes_multiply(rcon, 2)
+
+        elif i % nk == 4:
+            # Дополнительный SubWord для AES-256.
+            temp = [SBOX[b] for b in temp]
+
+        words.append([
+            words[i - nk][j] ^ temp[j]
+            for j in range(4)
+        ])
+
+    # 60 слов группируются в 15 раундовых ключей.
+    return [
+        bytes(
+            byte
+            for word in words[round_index * 4:round_index * 4 + 4]
+            for byte in word
+        )
+        for round_index in range(nr + 1)
+    ]
 
 def read_blocks(filename, block_size:int=BASE_BLOCK_SIZE):
     result = []
@@ -173,10 +220,32 @@ def read_blocks(filename, block_size:int=BASE_BLOCK_SIZE):
             result.append(block)
     return result
 
-def pad_data(input_block: bytes, block_size:int=BASE_BLOCK_SIZE):
-    # print(input_block)
-    p_len = block_size - len(input_block) % block_size
-    return input_block + bytes([p_len]) * p_len
+
+def pad_data(
+        input_block: bytes,
+        block_size: int = BASE_BLOCK_SIZE
+) -> bytes:
+    pad_len = block_size - len(input_block) % block_size
+    return input_block + bytes([pad_len]) * pad_len
+
+
+def unpad_data(
+        data: bytes,
+        block_size: int = BASE_BLOCK_SIZE
+) -> bytes:
+    if not data or len(data) % block_size != 0:
+        raise ValueError("Некорректная длина данных")
+
+    pad_len = data[-1]
+
+    if not 1 <= pad_len <= block_size:
+        raise ValueError("Некорректное дополнение")
+
+    if data[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise ValueError("Некорректное дополнение")
+
+    return data[:-pad_len]
+
 
 def to_aes(input_block: bytes) -> list[list[int]]:
     return [
@@ -191,6 +260,7 @@ def from_aes(input_state: list[list[int]]) -> bytes:
         for col in range(4)
         for row in range(4)
     )
+
 
 def gf_power(a: int, power: int) -> int:
     result = 1
@@ -232,6 +302,19 @@ def make_sbox() -> list[int]:
     return result
 
 
+def add_round_key(
+        input_state: list[list[int]],
+        round_key: bytes
+) -> list[list[int]]:
+    result = [row[:] for row in input_state]
+
+    for row in range(4):
+        for col in range(4):
+            result[row][col] ^= round_key[4 * col + row]
+
+    return result
+
+
 SBOX = make_sbox()
 
 INV_SBOX = [0] * 256
@@ -239,11 +322,111 @@ for i, value in enumerate(SBOX):
     INV_SBOX[value] = i
 
 
-with open(f"encrypt_{FILE}", "r") as new:
-    data = read_blocks(FILE)
-    for i in range(len(data)):
-        _block = data[i]
-        state = to_aes(_block)
-        s_bytes = sub_bytes(state, sbox)
-        print(s_bytes)
-        s_rows = shift_rows(state)
+test_key = bytes(range(32))
+round_keys = key_expansion(test_key)
+
+assert len(round_keys) == 15
+assert all(len(k) == 16 for k in round_keys)
+
+print(test_key)
+print(round_keys)
+
+def aes_encrypt_block(
+        block: bytes,
+        round_keys: list[bytes]
+) -> bytes:
+    if len(block) != 16:
+        raise ValueError("Размер блока должен быть 16 байт")
+
+    state = to_aes(block)
+
+    # Начальный раунд.
+    state = add_round_key(state, round_keys[0])
+
+    # Раунды 1–13.
+    for rnd in range(1, 14):
+        state = sub_bytes(state)
+        state = shift_rows(state)
+        state = mix_columns(state)
+        state = add_round_key(state, round_keys[rnd])
+
+    # Раунд 14 — без MixColumns.
+    state = sub_bytes(state, SBOX)
+    state = shift_rows(state)
+    state = add_round_key(state, round_keys[14])
+
+    return from_aes(state)
+
+
+def aes_decrypt_block(
+        block: bytes,
+        round_keys: list[bytes]
+) -> bytes:
+    if len(block) != 16:
+        raise ValueError("Размер блока должен быть 16 байт")
+
+    state = to_aes(block)
+
+    state = add_round_key(state, round_keys[14])
+
+    for rnd in range(13, 0, -1):
+        state = inv_shift_rows(state)
+        state = inv_sub_bytes(state)
+        state = add_round_key(state, round_keys[rnd])
+        state = inv_mix_columns(state)
+
+    state = inv_shift_rows(state)
+    state = inv_sub_bytes(state)
+    state = add_round_key(state, round_keys[0])
+
+    return from_aes(state)
+
+
+def aes_encrypt(data: bytes, key: bytes) -> bytes:
+    round_keys = key_expansion(key)
+    padded = pad_data(data)
+
+    return b"".join(
+        aes_encrypt_block(padded[i:i + 16], round_keys)
+        for i in range(0, len(padded), 16)
+    )
+
+
+def aes_decrypt(ciphertext: bytes, key: bytes) -> bytes:
+    if not ciphertext or len(ciphertext) % 16 != 0:
+        raise ValueError("Некорректная длина шифротекста")
+
+    round_keys = key_expansion(key)
+
+    decrypted = b"".join(
+        aes_decrypt_block(ciphertext[i:i + 16], round_keys)
+        for i in range(0, len(ciphertext), 16)
+    )
+
+    return unpad_data(decrypted)
+
+
+def encrypt_file(filename: str, key: bytes) -> None:
+    with open(filename, "rb") as f:
+        data = f.read()
+
+    ciphertext = aes_encrypt(data, key)
+
+    with open(f"encrypt_{filename}", "wb") as f:
+        f.write(ciphertext)
+
+
+def decrypt_file(filename: str, key: bytes) -> None:
+    with open(f"encrypt_{filename}", "rb") as f:
+        ciphertext = f.read()
+
+    plaintext = aes_decrypt(ciphertext, key)
+
+    with open(f"decrypt_{filename}", "wb") as f:
+        f.write(plaintext)
+
+key = bytes(range(32))
+
+print(key)
+encrypt_file(FILE, key)
+decrypt_file(FILE, key)
